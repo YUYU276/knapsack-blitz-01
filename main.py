@@ -1,253 +1,175 @@
-"""Exact 0/1 knapsack for the make.fun program/v1 file interface."""
-import os
+"""Exact batched 0/1 knapsack solver for 0/1 Knapsack Blitz.
+
+Reads a batch of cases from a file under /input and writes one answer
+per case to /output. Standard input/output are used only when no input
+file is present, so the public sample check still works.
+Pure Python 3.13 standard library, no network.
+
+Each case picks the cheapest exact method the rules guarantee:
+
+- every usable item fits: take them all
+- few usable items (n <= 30): meet in the middle
+- n * capacity small: dynamic programming over capacities
+- n * total value small: dynamic programming over values
+- anything else: a Pareto frontier of (weight, value) pairs
+"""
+
 import sys
+from bisect import bisect_right
+from os import listdir
+
+CAPACITY_LIMIT = 2_000_000
+VALUE_LIMIT = 2_000_000
+MEET_LIMIT = 30
 
 
-def packed_capacity(items, capacity, total_profit, threshold=0):
-    """Max profit for each budget, as lanes of one Python integer.
-
-    If threshold > 0, return the least budget reaching it (or capacity + 1).
-    Each lane has a spare high bit; no arithmetic carries between lanes.
-    """
-    low = total_profit.bit_length()
-    width = low + 1
-    mask = (1 << (width * (capacity + 1))) - 1
-    ones = mask // ((1 << width) - 1)
-    guards = ones << low
-    dp = 0
-    for cost, profit in items:
-        if cost > capacity:
-            continue
-        take = ((dp + profit * ones) << (width * cost)) & mask
-        difference = (take | guards) - dp
-        winners = difference & guards
-        dp += difference & (winners - (winners >> low))
-    if not threshold:
-        return dp >> (width * capacity)
-    hits = ((dp | guards) - threshold * ones) & guards
-    return ((hits & -hits).bit_length() - 1) // width if hits else capacity + 1
-
-
-def meet(items, capacity):
-    """Sorted half-subsets, joined by a monotone sweep (no per-subset search)."""
-    from bisect import bisect_left
-
-    bits = sum(v for w, v in items).bit_length()
-    mask = (1 << bits) - 1
-    limit = (capacity + 1) << bits
-    middle = len(items) // 2
-
-    def subsets(part):
-        states = [0]
-        for w, v in part:
-            increment = (w << bits) + v
-            old = states
-            if old[-1] + increment >= limit:
-                old = old[:bisect_left(old, limit - increment)]
-            # Before sort() there are exactly two sorted runs to merge.
-            states += [state + increment for state in old]
-            states.sort()
-        return states
-
-    right = subsets(items[middle:])
-    right.append(limit)  # sentinel above every feasible choice
-    best = high = j = 0
-    for state in reversed(subsets(items[:middle])):
-        bound = limit - (state & ~mask)
-        while right[j] < bound:
-            v = right[j] & mask
-            if v > high:
-                high = v
-            j += 1
-        v = (state & mask) + high
-        if v > best:
-            best = v
-    return best
-
-class _Limit(Exception):
-    pass
-
-
-def optimize(items, capacity, budget=640):
-    """Solve a nonempty list of feasible positive-profit items not all fitting."""
-    n = len(items)
-    if n == 2:
-        return max(items[0][1], items[1][1])
-    if n == 3:
-        (w1, a), (w2, b), (w3, c) = items
-        return max(a, b, c, a + b if w1 + w2 <= capacity else 0,
-                   b + c if w2 + w3 <= capacity else 0,
-                   a + c if w1 + w3 <= capacity else 0)
-    if n > 8 * capacity:
-        # One can never take more than W//w copies of a given weight.
-        buckets = [[] for _ in range(capacity + 1)]
-        for w, v in items:
-            buckets[w].append(v)
+def parse_cases(data):
+    """Split the raw input bytes into (items, capacity) per case."""
+    numbers = list(map(int, data.split()))
+    pos = 0
+    total = numbers[pos]
+    pos += 1
+    cases = []
+    for _ in range(total):
+        count = numbers[pos]
+        capacity = numbers[pos + 1]
+        pos += 2
         items = []
-        for w in range(1, capacity + 1):
-            vals = buckets[w]
-            if vals:
-                k = capacity // w
-                if k == 1:
-                    items.append((w, max(vals)))
-                else:
-                    if len(vals) > k:
-                        vals.sort(reverse=True)
-                        vals = vals[:k]
-                    items.extend((w, v) for v in vals)
-        n = len(items)
-        if sum(w for w, v in items) <= capacity:
-            return sum(v for w, v in items)
-
-    # Distinct rational densities differ by at least 1/(w_i*w_j). This
-    # integer key separates them even when IEEE doubles would round to a tie.
-    shift = 2 * min(capacity, 10**12).bit_length()
-    items.sort(key=lambda pair: (pair[1] << shift) // pair[0], reverse=True)
-    left = capacity
-    prefix = 0
-    for split, (bw, bv) in enumerate(items):
-        if bw > left:
-            break
-        left -= bw
-        prefix += bv
-    if not left:
-        return prefix
-    upper = prefix + left * bv // bw
-    if upper == prefix:
-        return prefix
-
-    # Both taking later items that fit and replacing the last prefix item
-    # produce *feasible* lower bounds, never the final answer without proof.
-    spare = left
-    best = prefix
-    for w, v in items[split + 1:]:
-        if w <= spare:
-            spare -= w
-            best += v
-            if not spare:
-                break
-    if best == upper:
-        return best
-    if split:
-        last_w, last_v = items[split - 1]
-        room = left + last_w
-        base = prefix - last_v
-        for w, v in items[split:]:
-            if w <= room and base + v > best:
-                best = base + v
-    if best == upper:
-        return best
-
-    # Explore edits to the greedy prefix. When feasible an improving
-    # completion must add a right item; when overweight it must remove a
-    # left item. Each side's indices move in one direction.
-    def visit(i, j, room, value, depth):
-        nonlocal best, budget
-        budget -= 1
-        if budget < 0 or depth >= 64:
-            raise _Limit
-        if room >= 0:
-            if value > best:
-                best = value
-                if best == upper:
-                    raise _Limit
-            while j < n:
-                w, v = items[j]
-                # Fractional bound for *all* edits still possible here.
-                if room * v < (best + 1 - value) * w:
-                    break
-                j += 1
-                visit(i, j, room - w, value + v, depth + 1)
-        else:
-            while i >= 0:
-                w, v = items[i]
-                if room * v < (best + 1 - value) * w:
-                    break
-                i -= 1
-                visit(i, j, room + w, value - v, depth + 1)
-
-    try:
-        visit(split - 1, split, left, prefix, 0)
-        return best
-    except _Limit:
-        if best == upper:
-            return best
-
-    # Lagrangian fixing: changing an item's preferred side costs its exact
-    # reduced profit |v*bw - w*bv| from the fractional upper numerator.
-    allowance = (prefix - best - 1) * bw + left * bv
-    core = []
-    fixed = 0
-    for i, (w, v) in enumerate(items):
-        if abs(v * bw - w * bv) <= allowance:
-            core.append((w, v))
-        elif i < split:
-            capacity -= w
-            fixed += v
-    core = [(w, v) for w, v in core if w <= capacity]
-    value_sum = sum(v for w, v in core)
-    weight_sum = sum(w for w, v in core)
-    if weight_sum <= capacity:
-        return max(best, fixed + value_sum)
-
-    # Complement by profit: omitting at most y profit must shed
-    # weight_sum-capacity weight. A threshold hit gives the minimal such y.
-    omitted = min(value_sum, value_sum - (best + 1 - fixed))
-    if omitted < 0:
-        return best
-    count = len(core)
-    if count <= 30 and (2 << ((count + 1) // 2)) < count * min(capacity, omitted + 1):
-        exact = meet(core, capacity)
-    elif capacity <= omitted:
-        exact = packed_capacity(core, capacity, value_sum)
-    else:
-        lost = packed_capacity(((v, w) for w, v in core), omitted,
-                               weight_sum, weight_sum - capacity)
-        if lost > omitted:
-            return best
-        exact = value_sum - lost
-    return max(best, fixed + exact)
+        for _ in range(count):
+            weight = numbers[pos]
+            value = numbers[pos + 1]
+            pos += 2
+            if weight <= capacity:
+                items.append((weight, value))
+        cases.append((items, capacity))
+    return cases
 
 
-def solve_batch(raw):
-    a = raw.split()
+def all_fit(items, capacity):
+    """True when every usable item fits at once."""
+    return sum(w for w, _ in items) <= capacity
+
+
+def meet_in_middle(items, capacity):
+    """Exact answer by splitting the items into two halves."""
+    half = len(items) // 2
+    left = subsets(items[:half])
+    right = subsets(items[half:])
+    right.sort()
+    best_weights = []
+    best_values = []
+    best = -1
+    for weight, value in right:
+        if value > best:
+            best = value
+            best_weights.append(weight)
+            best_values.append(value)
+    answer = 0
+    for weight, value in left:
+        if weight > capacity:
+            continue
+        room = capacity - weight
+        slot = bisect_right(best_weights, room) - 1
+        if slot >= 0:
+            total = value + best_values[slot]
+            if total > answer:
+                answer = total
+    return answer
+
+
+def subsets(items):
+    """Every (weight, value) of every subset, duplicates kept."""
+    pairs = [(0, 0)]
+    for weight, value in items:
+        pairs += [(w + weight, v + value) for w, v in pairs]
+    return pairs
+
+
+def dp_capacity(items, capacity):
+    """Classic DP: best value for each capacity up to the limit."""
+    table = [0] * (capacity + 1)
+    tab = table
+    for weight, value in items:
+        for room in range(capacity, weight - 1, -1):
+            candidate = tab[room - weight] + value
+            if candidate > tab[room]:
+                tab[room] = candidate
+    return tab[capacity]
+
+
+def dp_value(items, capacity):
+    """DP over values: least weight reaching each total value."""
+    total_value = sum(v for _, v in items)
+    infinity = capacity + 1
+    table = [infinity] * (total_value + 1)
+    table[0] = 0
+    for weight, value in items:
+        for reached in range(total_value, value - 1, -1):
+            candidate = table[reached - value] + weight
+            if candidate < table[reached]:
+                table[reached] = candidate
+    for reached in range(total_value, -1, -1):
+        if table[reached] <= capacity:
+            return reached
+    return 0
+
+
+def pareto(items, capacity):
+    """Exact answer from the nondominated (weight, value) frontier."""
+    frontier = [(0, 0)]
+    for weight, value in items:
+        grown = [(w + weight, v + value) for w, v in frontier
+                 if w + weight <= capacity]
+        merged = sorted(frontier + grown)
+        frontier = []
+        best = -1
+        for w, v in merged:
+            if v > best:
+                best = v
+                frontier.append((w, v))
+    return frontier[-1][1] if frontier else 0
+
+
+def solve_case(items, capacity):
+    """Pick the cheapest exact method this case allows."""
+    if not items or capacity == 0:
+        return 0
+    if all_fit(items, capacity):
+        return sum(v for _, v in items)
+    count = len(items)
+    if count <= MEET_LIMIT:
+        return meet_in_middle(items, capacity)
+    if count * capacity <= CAPACITY_LIMIT:
+        return dp_capacity(items, capacity)
+    total_value = sum(v for _, v in items)
+    if count * total_value <= VALUE_LIMIT:
+        return dp_value(items, capacity)
+    return pareto(items, capacity)
+
+
+def solve_all(data):
+    """Answer every case in the batch, one integer per line."""
     answers = []
-    p = 1
-    for _ in range(int(a[0])):
-        n, capacity = int(a[p]), int(a[p + 1])
-        end = p + 2 + 2 * n
-        if capacity == 0 or n == 0:
-            answer = 0
-        elif capacity >= n * 10**12:  # even n maximum legal weights fit
-            answer = sum(map(int, a[p + 3:end:2]))
-        else:
-            weights = list(map(int, a[p + 2:end:2]))
-            values = a[p + 3:end:2]
-            if sum(weights) <= capacity:
-                answer = sum(map(int, values))
-            else:
-                items = [(w, int(v)) for w, v in zip(weights, values)
-                         if w <= capacity and v != b'0']
-                if len(items) < n and sum(w for w, v in items) <= capacity:
-                    answer = sum(v for w, v in items)
-                else:
-                    answer = optimize(items, capacity)
-        answers.append(str(answer))
-        p = end
-    return ('\n'.join(answers) + '\n').encode()
+    for items, capacity in parse_cases(data):
+        answers.append(str(solve_case(items, capacity)))
+    return ("\n".join(answers) + "\n").encode("ascii")
 
 
-def run(input_dir='/input', output_dir='/output'):
-    name = next(x for x in os.listdir(input_dir) if x.endswith('.in'))
-    with open(os.path.join(input_dir, name), 'rb') as f:
-        answers = solve_batch(f.read())
-    with open(os.path.join(output_dir, name[:-3] + '.out'), 'wb') as f:
-        f.write(answers)
+def run(indir="/input", outdir="/output"):
+    """File contract first, stdin/stdout as a fallback."""
+    try:
+        names = listdir(indir)
+    except FileNotFoundError:
+        names = []
+    for name in names:
+        if name.endswith(".in"):
+            with open(indir + "/" + name, "rb") as handle:
+                blob = handle.read()
+            with open(outdir + "/" + name[:-3] + ".out", "wb") as handle:
+                handle.write(solve_all(blob))
+            return
+    sys.stdout.buffer.write(solve_all(sys.stdin.buffer.read()))
 
 
-if __name__ == '__main__':
-    # Exactly the same file protocol for temporary local directories.
-    if len(sys.argv) == 3:
-        run(sys.argv[1], sys.argv[2])
-    else:
-        run()
+if __name__ == "__main__":
+    run()
